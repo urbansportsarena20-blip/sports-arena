@@ -355,6 +355,7 @@ body{font-family:'Segoe UI',system-ui,sans-serif;background:#F0F4F0;color:var(--
     </div>
     <div class="form-group">
       <label class="form-label">Customer * <span class="lbl-link" onclick="openPlayerModal()">+ Add Player</span></label>
+      <input class="form-input" type="search" id="bkPlayerSearch" placeholder="🔍 Search by name or number" oninput="filterPlayers('bkCustomer', this.value)" style="margin-bottom:8px"/>
       <select class="form-select" id="bkCustomer" onchange="onCustomerChange()">
         <option value="">-- Select Player --</option>
       </select>
@@ -442,6 +443,7 @@ body{font-family:'Segoe UI',system-ui,sans-serif;background:#F0F4F0;color:var(--
     <input type="hidden" id="mpEntryId"/>
     <div class="form-group">
       <label class="form-label">Player * <span class="lbl-link" onclick="openPlayerModal()">+ New</span></label>
+      <input class="form-input" type="search" id="mpPlayerSearch" placeholder="🔍 Search by name or number" oninput="filterPlayers('mpPlayer', this.value)" style="margin-bottom:8px"/>
       <select class="form-select" id="mpPlayer" onchange="onMpPlayerChange()"><option value="">-- Select --</option></select>
     </div>
     <div class="form-group"><label class="form-label">Phone</label><input class="form-input" type="tel" id="mpPhone"/></div>
@@ -520,6 +522,21 @@ body{font-family:'Segoe UI',system-ui,sans-serif;background:#F0F4F0;color:var(--
 
     <div style="height:12px"></div>
     <button class="btn btn-primary" id="pmSubmitBtn" onclick="submitMarkPaid()">✅ Confirm Payment</button>
+  </div>
+</div>
+
+<!-- GROUP SHARE MODAL -->
+<div class="modal-overlay" id="groupModal">
+  <div class="modal">
+    <div class="modal-header">
+      <div class="modal-title">📢 Send to WhatsApp Group</div>
+      <button class="modal-close" onclick="closeModal('groupModal')">✕</button>
+    </div>
+    <div style="font-size:12px;color:var(--text-soft);margin-bottom:8px">Edit the message if needed, then pick your group in WhatsApp.</div>
+    <textarea class="form-input" id="grpMsg" rows="6" style="resize:vertical;font-size:14px"></textarea>
+    <div style="height:12px"></div>
+    <button class="btn btn-primary" onclick="sendToGroup()">💬 Send to Group</button>
+    <button class="btn btn-secondary" onclick="closeModal('groupModal')">Skip</button>
   </div>
 </div>
 
@@ -608,6 +625,24 @@ function checkPin() {
 function applyRole() {
   document.getElementById('roleBadge').textContent = currentRole==='admin' ? '👑 Admin' : '👤 Staff';
   document.body.classList.toggle('role-staff', currentRole==='staff');
+}
+
+// ── WHATSAPP GROUP SHARE ──────────────────────────────────────────
+function showNotification(title, body) {
+  var who = currentRole === 'admin' ? 'Admin' : 'Staff';
+  var msg = '🏟️ *URBAN SPORTS ARENA*\n*' + title + '*\n' + body + '\n_by ' + who + '_';
+  setTimeout(function() {
+    document.getElementById('grpMsg').value = msg;
+    document.getElementById('groupModal').classList.add('open');
+  }, 400);
+}
+function sendToGroup() {
+  var msg = document.getElementById('grpMsg').value;
+  closeModal('groupModal');
+  window.location.href = 'whatsapp://send?text=' + encodeURIComponent(msg);
+  setTimeout(function() {
+    window.open('https://api.whatsapp.com/send?text=' + encodeURIComponent(msg), '_blank');
+  }, 1500);
 }
 function doLogout() {
   sessionStorage.clear();
@@ -777,6 +812,7 @@ function bkCardHtml(b) {
 //  BOOKING MODAL
 // ═══════════════════════════════════════
 function openBookingModal() {
+  updatePlayerDropdowns();
   document.getElementById('bkEditId').value = '';
   document.getElementById('bkModalTitle').textContent = 'New Booking';
   document.getElementById('bkSubmitBtn').textContent  = '📅 Save Booking + Calendar Sync';
@@ -841,7 +877,15 @@ async function submitBooking() {
   btn.textContent = '⏳ Saving...'; btn.disabled = true;
   try {
     var r = await apiPost({ action: editId?'editBooking':'addBooking', id:editId, sport, date, start, end, customer:cust, phone, total, advance, advanceMode, status });
-    if (r.success) { showToast(editId?'✅ Booking updated!':'✅ Booking saved + Calendar synced!'); closeModal('bookingModal'); await reload(); }
+    if (r.success) {
+      showToast(editId?'✅ Booking updated!':'✅ Booking saved + Calendar synced!');
+      if (editId) {
+        showNotification('📝 Booking Updated', cust+' — '+sport+' on '+date+' ('+start+'-'+end+')', '📝');
+      } else {
+        showNotification('📅 New Booking!', cust+' — '+sport+' on '+date+' ('+start+'-'+end+') ₹'+total, '📅');
+      }
+      closeModal('bookingModal'); await reload();
+    }
     else showToast('❌ ' + (r.error||'Error'));
   } catch(e) { showToast('❌ Network error'); }
   btn.textContent = editId ? '✅ Update Booking' : '📅 Save Booking + Calendar Sync';
@@ -1064,6 +1108,10 @@ async function submitMarkPaid() {
     if (r.success) {
       var msg = currentPayType==='leave_due' ? '⏳ Due updated!' : '✅ Payment recorded!';
       showToast(msg);
+      if (currentPayType !== 'leave_due') {
+        var modeLabel = currentPayType==='full_cash' ? 'Cash 💵' : currentPayType==='full_online' ? 'Online 📱' : 'Split 🔀';
+        showNotification('💰 Payment Received!', b.customer + ' paid ₹' + currentDueAmt + ' via ' + modeLabel, '💰');
+      }
       closeModal('payModeModal');
       await reload();
     } else showToast('❌ '+(r.error||'Error'));
@@ -1133,21 +1181,47 @@ async function delPlayer(btn) {
   if (r.success) { showToast('🗑️ Player deleted!'); await reload(); }
   else showToast('❌ '+(r.error||'Error'));
 }
-function updatePlayerDropdowns() {
-  ['bkCustomer','mpPlayer'].forEach(function(selId) {
-    var sel = document.getElementById(selId);
-    if (!sel) return;
-    var cur = sel.value;
-    sel.innerHTML = '<option value="">-- Select Player --</option>';
-    players.forEach(function(p) {
-      var opt = document.createElement('option');
-      opt.value = p.name;
-      opt.setAttribute('data-phone', p.phone);
-      opt.textContent = p.name + (p.phone?' ('+p.phone+')':'');
-      sel.appendChild(opt);
-    });
-    if (cur) sel.value = cur;
+function fillPlayerSelect(selId, q) {
+  var sel = document.getElementById(selId);
+  if (!sel) return;
+  var cur = sel.value;
+  var term = String(q || '').toLowerCase().trim();
+  var digits = term.replace(/[^0-9]/g, '');
+  var list = players.filter(function(p) {
+    if (!term) return true;
+    var nameHit  = String(p.name || '').toLowerCase().indexOf(term) !== -1;
+    var phoneHit = digits && String(p.phone || '').replace(/[^0-9]/g, '').indexOf(digits) !== -1;
+    return nameHit || phoneHit;
   });
+  sel.innerHTML = '<option value="">' + (term ? (list.length ? '-- ' + list.length + ' match(es) --' : '-- No player found --') : '-- Select Player --') + '</option>';
+  list.forEach(function(p) {
+    var opt = document.createElement('option');
+    opt.value = p.name;
+    opt.setAttribute('data-phone', p.phone);
+    opt.textContent = p.name + (p.phone ? ' (' + p.phone + ')' : '');
+    sel.appendChild(opt);
+  });
+  if (cur) {
+    var still = Array.prototype.some.call(sel.options, function(o){ return o.value === cur; });
+    if (still) sel.value = cur;
+  }
+}
+function updatePlayerDropdowns() {
+  ['bkPlayerSearch', 'mpPlayerSearch'].forEach(function(id) {
+    var el = document.getElementById(id);
+    if (el) el.value = '';
+  });
+  fillPlayerSelect('bkCustomer', '');
+  fillPlayerSelect('mpPlayer', '');
+}
+function filterPlayers(selId, q) {
+  fillPlayerSelect(selId, q);
+  var sel = document.getElementById(selId);
+  // Exactly one match: pick it automatically and fill the phone
+  if (String(q || '').trim() && sel.options.length === 2) {
+    sel.selectedIndex = 1;
+    if (selId === 'bkCustomer') onCustomerChange(); else onMpPlayerChange();
+  }
 }
 function onMpPlayerChange() {
   var sel = document.getElementById('mpPlayer');
@@ -1321,6 +1395,9 @@ async function submitMatch() {
     var r = await apiPost(payload);
     if (r && r.success) {
       showToast(editId?'✅ Match updated!':'✅ Match created!');
+      if (!editId) {
+        showNotification('⚽ New Community Match!', sport+' on '+date+' '+start+'-'+end+(cost?' ₹'+cost:''), '⚽');
+      }
       closeModal('matchModal');
       await reload();
     } else {

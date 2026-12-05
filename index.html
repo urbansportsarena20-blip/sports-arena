@@ -515,6 +515,10 @@ body{font-family:'Segoe UI',system-ui,sans-serif;background:#F0F4F0;color:var(--
         <label class="form-label">Partial Payment ₹ (optional)</label>
         <input class="form-input" type="number" id="pmPartialAmt" placeholder="0 — enter if they paid something"/>
       </div>
+      <div class="form-group">
+        <label class="form-label">Partial amount paid via</label>
+        <select class="form-select" id="pmPartialMode"><option value="">-- Select --</option><option value="Cash">💵 Cash</option><option value="Online">📱 Online (UPI)</option></select>
+      </div>
       <div style="background:#FFF3E0;border-radius:8px;padding:10px;font-size:13px;color:#E65100">
         ⏳ Remaining amount will stay as Due
       </div>
@@ -860,6 +864,79 @@ function onCustomerChange() {
   var opt = sel.options[sel.selectedIndex];
   if (opt) { var ph = opt.getAttribute('data-phone'); if(ph) document.getElementById('bkPhone').value = ph; }
 }
+// ── CASH / ONLINE SPLIT HELPERS ───────────────────────────────────
+function getCashOnline(b) {
+  var adv = Number(b.advance) || 0;
+  var hasSplit = (b.cashAmt !== undefined && b.cashAmt !== '') || (b.onlineAmt !== undefined && b.onlineAmt !== '');
+  if (hasSplit) return { cash: Number(b.cashAmt) || 0, online: Number(b.onlineAmt) || 0 };
+  if (b.advanceMode === 'Cash')   return { cash: adv, online: 0 };
+  if (b.advanceMode === 'Online') return { cash: 0, online: adv };
+  return { cash: 0, online: 0 };
+}
+function sumBreakdown(list) {
+  var cash = 0, online = 0, collected = 0;
+  list.forEach(function(b) {
+    var co = getCashOnline(b);
+    cash += co.cash; online += co.online; collected += Number(b.advance) || 0;
+  });
+  return { cash: cash, online: online, collected: collected, unspecified: Math.max(0, collected - cash - online) };
+}
+function modeFromAmts(cash, online, fallback) {
+  if (cash > 0 && online > 0) return 'Split';
+  if (cash > 0) return 'Cash';
+  if (online > 0) return 'Online';
+  return fallback || '';
+}
+function amtLine(total, advance, due, cash, online) {
+  var s = '💰 Total: ₹' + total + '\n✅ Advance paid: ₹' + advance;
+  var parts = [];
+  if (cash) parts.push('💵 Cash ₹' + cash);
+  if (online) parts.push('📱 Online ₹' + online);
+  if (parts.length) s += ' (' + parts.join(', ') + ')';
+  s += due > 0 ? '\n⏳ Due: ₹' + due : '\n✅ No due';
+  return s;
+}
+// Cash/online amounts for a booking form save
+function calcBookingSplit(orig, advance, mode) {
+  var cash = 0, online = 0;
+  if (orig) {
+    var base = getCashOnline(orig);
+    var prev = Number(orig.advance) || 0;
+    var delta = advance - prev;
+    cash = base.cash; online = base.online;
+    if (delta >= 0) {
+      var add = delta + Math.max(0, prev - base.cash - base.online);
+      if (mode === 'Cash') cash += add; else if (mode === 'Online') online += add;
+    } else {
+      cash = mode === 'Cash' ? advance : 0;
+      online = mode === 'Online' ? advance : 0;
+    }
+  } else {
+    cash = mode === 'Cash' ? advance : 0;
+    online = mode === 'Online' ? advance : 0;
+  }
+  return { cash: cash, online: online };
+}
+// Result of recording a payment from the Payments tab
+function calcPaymentUpdate(b, type, cashIn, onlineIn, partial, partialMode) {
+  var total = Number(b.total) || 0, prevAdv = Number(b.advance) || 0;
+  var base = getCashOnline(b);
+  var remaining = Math.max(0, total - prevAdv);
+  var nowCash = 0, nowOnline = 0;
+  if (type === 'full_online') nowOnline = remaining;
+  else if (type === 'full_cash') nowCash = remaining;
+  else if (type === 'split') { nowCash = cashIn; nowOnline = onlineIn; }
+  else if (type === 'leave_due') {
+    if (partialMode === 'Cash') nowCash = partial;
+    else if (partialMode === 'Online') nowOnline = partial;
+  }
+  var paidNow = (type === 'leave_due') ? partial : nowCash + nowOnline;
+  var newAdvance = prevAdv + paidNow;
+  var newDue = Math.max(0, total - newAdvance);
+  return { cash: base.cash + nowCash, online: base.online + nowOnline, nowCash: nowCash, nowOnline: nowOnline,
+           paidNow: paidNow, newAdvance: newAdvance, newDue: newDue, status: newDue === 0 ? 'Paid' : 'Pending' };
+}
+
 async function submitBooking() {
   var editId = document.getElementById('bkEditId').value;
   var sport  = document.getElementById('bkSport').value;
@@ -873,17 +950,20 @@ async function submitBooking() {
   var status  = document.getElementById('bkStatus').value;
   var advanceMode = document.getElementById('bkAdvanceMode') ? document.getElementById('bkAdvanceMode').value : '';
   if (!sport||!date||!start||!end||!cust||!total) { showToast('❌ Fill all required fields!'); return; }
+  var origB = editId ? bookings.find(function(x){ return x.id===editId; }) : null;
+  var advDelta = advance - (origB ? (Number(origB.advance)||0) : 0);
+  if (advDelta > 0 && !advanceMode) { showToast('❌ Select Advance Payment Mode (Cash / Online)'); return; }
+  var split = calcBookingSplit(origB, advance, advanceMode);
+  var sentMode = modeFromAmts(split.cash, split.online, advanceMode);
+  var dueNow = Math.max(0, total - advance);
   var btn = document.getElementById('bkSubmitBtn');
   btn.textContent = '⏳ Saving...'; btn.disabled = true;
   try {
-    var r = await apiPost({ action: editId?'editBooking':'addBooking', id:editId, sport, date, start, end, customer:cust, phone, total, advance, advanceMode, status });
+    var r = await apiPost({ action: editId?'editBooking':'addBooking', id:editId, sport, date, start, end, customer:cust, phone, total, advance, advanceMode:sentMode, cashAmt:split.cash, onlineAmt:split.online, status });
     if (r.success) {
       showToast(editId?'✅ Booking updated!':'✅ Booking saved + Calendar synced!');
-      if (editId) {
-        showNotification('📝 Booking Updated', cust+' — '+sport+' on '+date+' ('+start+'-'+end+')', '📝');
-      } else {
-        showNotification('📅 New Booking!', cust+' — '+sport+' on '+date+' ('+start+'-'+end+') ₹'+total, '📅');
-      }
+      var bkInfo = cust + ' — ' + sport + '\n📅 ' + date + '  🕐 ' + start + '-' + end + '\n' + amtLine(total, advance, dueNow, split.cash, split.online);
+      showNotification(editId ? '📝 Booking Updated' : '📅 New Booking!', bkInfo);
       closeModal('bookingModal'); await reload();
     }
     else showToast('❌ ' + (r.error||'Error'));
@@ -943,8 +1023,10 @@ function renderPayments() {
   var totRev   = bookings.reduce(function(s,b){ return s+(Number(b.total)||0); }, 0);
   var totColl  = bookings.reduce(function(s,b){ return s+(Number(b.advance)||0); }, 0);
   var totDue   = bookings.reduce(function(s,b){ return s+(Number(b.due)||0); }, 0);
-  var totCash  = bookings.reduce(function(s,b){ return b.advanceMode==='Cash'  ? s+(Number(b.advance)||0) : s; }, 0);
-  var totOnline= bookings.reduce(function(s,b){ return b.advanceMode==='Online'? s+(Number(b.advance)||0) : s; }, 0);
+  var bdAll    = sumBreakdown(bookings);
+  var totCash  = bdAll.cash;
+  var totOnline= bdAll.online;
+  var totUnspec= bdAll.unspecified;
   var pending  = bookings.filter(function(b){ return b.status==='Pending' && (Number(b.due)||0)>0; });
   var html = '<div class="stats-row">'
     + '<div class="stat-card"><div class="stat-val">₹'+totRev.toLocaleString()+'</div><div class="stat-label">Total Revenue</div></div>'
@@ -960,6 +1042,7 @@ function renderPayments() {
     + '<div style="display:flex;justify-content:space-between;align-items:center;padding:8px 0">'
     + '<div style="display:flex;align-items:center;gap:8px"><span style="font-size:18px">📱</span><span style="font-weight:600">Online (UPI)</span></div>'
     + '<div style="font-size:16px;font-weight:800;color:var(--blue)">₹'+totOnline.toLocaleString()+'</div></div>'
+    + (totUnspec>0 ? '<div style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-top:1px solid #F0F0F0"><div style="display:flex;align-items:center;gap:8px"><span style="font-size:18px">❔</span><span style="font-weight:600">Mode not recorded</span></div><div style="font-size:16px;font-weight:800;color:#9E9E9E">₹'+totUnspec.toLocaleString()+'</div></div>' : '')
     + '</div>'
     + '<div class="section-title">Due Payments</div>';
   if (!pending.length) html += '<div class="card" style="text-align:center;padding:20px;color:#9E9E9E">All payments cleared 🎉</div>';
@@ -998,6 +1081,7 @@ function selectPayType(type) {
   }
   if (type==='leave_due') {
     document.getElementById('pmPartialAmt').value = '';
+    var pmPm = document.getElementById('pmPartialMode'); if (pmPm) pmPm.value = '';
   }
 }
 
@@ -1062,39 +1146,22 @@ async function submitMarkPaid() {
   var id = document.getElementById('pmBkId').value;
   var b  = bookings.find(function(x){ return x.id===id; });
   if (!b) return;
-
   if (!currentPayType) { showToast('❌ Select how it was paid!'); return; }
 
-  var newAdvance = Number(b.advance)||0;
-  var newDue = Number(b.due)||0;
-  var advanceMode = '';
-  var newStatus = b.status;
-
-  if (currentPayType === 'full_online') {
-    newAdvance = Number(b.total);
-    newDue = 0;
-    advanceMode = 'Online';
-    newStatus = 'Paid';
-  } else if (currentPayType === 'full_cash') {
-    newAdvance = Number(b.total);
-    newDue = 0;
-    advanceMode = 'Cash';
-    newStatus = 'Paid';
-  } else if (currentPayType === 'split') {
-    var cash   = Number(document.getElementById('pmCashAmt').value)||0;
-    var online = Number(document.getElementById('pmOnlineAmt').value)||0;
-    if (!cash && !online) { showToast('❌ Enter cash or online amount!'); return; }
-    newAdvance = (Number(b.advance)||0) + cash + online;
-    newDue = Math.max(0, Number(b.total) - newAdvance);
-    advanceMode = 'Split';
-    newStatus = newDue===0 ? 'Paid' : 'Pending';
+  var cashIn = 0, onlineIn = 0, partial = 0, partialMode = '';
+  if (currentPayType === 'split') {
+    cashIn   = Number(document.getElementById('pmCashAmt').value)||0;
+    onlineIn = Number(document.getElementById('pmOnlineAmt').value)||0;
+    if (!cashIn && !onlineIn) { showToast('❌ Enter cash or online amount!'); return; }
   } else if (currentPayType === 'leave_due') {
-    var partial = Number(document.getElementById('pmPartialAmt').value)||0;
-    newAdvance = (Number(b.advance)||0) + partial;
-    newDue = Math.max(0, Number(b.total) - newAdvance);
-    advanceMode = b.advanceMode || '';
-    newStatus = 'Pending';
+    partial = Number(document.getElementById('pmPartialAmt').value)||0;
+    var pmSel = document.getElementById('pmPartialMode');
+    partialMode = pmSel ? pmSel.value : '';
+    if (partial > 0 && pmSel && !partialMode) { showToast('❌ Select Cash or Online for the amount paid!'); return; }
   }
+
+  var u = calcPaymentUpdate(b, currentPayType, cashIn, onlineIn, partial, partialMode);
+  var sentMode = modeFromAmts(u.cash, u.online, b.advanceMode || '');
 
   var btn = document.getElementById('pmSubmitBtn');
   btn.textContent='⏳...'; btn.disabled=true;
@@ -1103,14 +1170,17 @@ async function submitMarkPaid() {
       action:'editBooking', id:b.id, sport:b.sport, date:b.date,
       start:cleanTime(b.start), end:cleanTime(b.end),
       customer:b.customer, phone:b.phone,
-      total:b.total, advance:newAdvance, advanceMode:advanceMode, status:newStatus
+      total:b.total, advance:u.newAdvance, advanceMode:sentMode,
+      cashAmt:u.cash, onlineAmt:u.online, status:u.status
     });
     if (r.success) {
-      var msg = currentPayType==='leave_due' ? '⏳ Due updated!' : '✅ Payment recorded!';
-      showToast(msg);
-      if (currentPayType !== 'leave_due') {
-        var modeLabel = currentPayType==='full_cash' ? 'Cash 💵' : currentPayType==='full_online' ? 'Online 📱' : 'Split 🔀';
-        showNotification('💰 Payment Received!', b.customer + ' paid ₹' + currentDueAmt + ' via ' + modeLabel, '💰');
+      showToast(currentPayType==='leave_due' ? '⏳ Due updated!' : '✅ Payment recorded!');
+      if (u.paidNow > 0) {
+        var how = [];
+        if (u.nowCash) how.push('💵 Cash ₹' + u.nowCash);
+        if (u.nowOnline) how.push('📱 Online ₹' + u.nowOnline);
+        var recv = '💰 Received now: ₹' + u.paidNow + (how.length ? ' (' + how.join(', ') + ')' : '');
+        showNotification('💰 Payment Received!', b.customer + ' — ' + b.sport + '\n📅 ' + b.date + '\n' + recv + '\n' + amtLine(Number(b.total)||0, u.newAdvance, u.newDue, u.cash, u.online));
       }
       closeModal('payModeModal');
       await reload();
@@ -1500,12 +1570,10 @@ function renderDaily() {
   var totalRevenue  = dayBk.reduce(function(s,b){ return s+(Number(b.total)||0); }, 0);
   var totalCollected= dayBk.reduce(function(s,b){ return s+(Number(b.advance)||0); }, 0);
   var totalDue      = dayBk.reduce(function(s,b){ return s+(Number(b.due)||0); }, 0);
-  var cashCollected = dayBk.reduce(function(s,b){
-    return (b.advanceMode==='Cash'||b.advanceMode==='Split') ? s+(Number(b.advance)||0) : s;
-  }, 0);
-  var onlineCollected = dayBk.reduce(function(s,b){
-    return (b.advanceMode==='Online'||b.advanceMode==='Split') ? s+(Number(b.advance)||0) : s;
-  }, 0);
+  var dBd = sumBreakdown(dayBk);
+  var cashCollected = dBd.cash;
+  var onlineCollected = dBd.online;
+  var dUnspec = dBd.unspecified;
   var cricketBk  = dayBk.filter(function(b){ return b.sport==='Cricket'; }).length;
   var footballBk = dayBk.filter(function(b){ return b.sport==='Football'; }).length;
   var paidBk    = dayBk.filter(function(b){ return b.status==='Paid'; }).length;
@@ -1534,6 +1602,7 @@ function renderDaily() {
     + '<span>💵 Cash</span><b style="color:var(--green)">₹' + cashCollected.toLocaleString() + '</b></div>'
     + '<div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid #F5F5F5">'
     + '<span>📱 Online (UPI)</span><b style="color:var(--blue)">₹' + onlineCollected.toLocaleString() + '</b></div>'
+    + (dUnspec>0 ? '<div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid #F5F5F5"><span>❔ Mode not recorded</span><b style="color:#9E9E9E">₹' + dUnspec.toLocaleString() + '</b></div>' : '')
     + '<div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid #F5F5F5">'
     + '<span>⏳ Due Remaining</span><b style="color:var(--orange)">₹' + totalDue.toLocaleString() + '</b></div>'
     + '<div style="display:flex;justify-content:space-between;padding:8px 0">'
@@ -1547,9 +1616,11 @@ function renderDaily() {
   dayBk.sort(function(a,b){ return a.start>b.start?1:-1; }).forEach(function(b) {
     var due = Number(b.due)||0;
     var modeHtml = '';
-    if (b.advanceMode==='Cash') modeHtml = '<span class="pay-mode-pill pay-mode-cash">💵 Cash</span>';
-    else if (b.advanceMode==='Online') modeHtml = '<span class="pay-mode-pill pay-mode-online">📱 Online</span>';
-    else if (b.advanceMode==='Split') modeHtml = '<span class="pay-mode-pill pay-mode-split">🔀 Split</span>';
+    var co = getCashOnline(b);
+    if (co.cash>0 && co.online>0) modeHtml = '<span class="pay-mode-pill pay-mode-split">🔀 Cash ₹'+co.cash+' + UPI ₹'+co.online+'</span>';
+    else if (co.cash>0) modeHtml = '<span class="pay-mode-pill pay-mode-cash">💵 Cash ₹'+co.cash+'</span>';
+    else if (co.online>0) modeHtml = '<span class="pay-mode-pill pay-mode-online">📱 UPI ₹'+co.online+'</span>';
+    else if ((Number(b.advance)||0)>0) modeHtml = '<span class="pay-mode-pill pay-mode-pending">❔ Mode not recorded</span>';
     else if (due>0) modeHtml = '<span class="pay-mode-pill pay-mode-pending">⏳ Pending</span>';
 
     html += '<div class="daily-bk-row">'

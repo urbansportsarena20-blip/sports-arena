@@ -337,6 +337,10 @@ body{font-family:'Segoe UI',system-ui,sans-serif;background:#F0F4F0;color:var(--
       <button class="modal-close" onclick="closeModal('bookingModal')">✕</button>
     </div>
     <input type="hidden" id="bkEditId"/>
+    <div class="form-group" id="bkVoiceBox">
+      <button type="button" class="btn btn-primary" id="bkVoiceBtn" onclick="startVoiceBooking()">🎤 Speak Booking</button>
+      <div id="bkVoiceText" style="font-size:12px;color:#616161;margin-top:6px"></div>
+    </div>
     <div class="form-group">
       <label class="form-label">Sport *</label>
       <select class="form-select" id="bkSport">
@@ -818,6 +822,8 @@ function bkCardHtml(b) {
 function openBookingModal() {
   updatePlayerDropdowns();
   document.getElementById('bkEditId').value = '';
+  document.getElementById('bkVoiceBox').style.display = 'block';
+  document.getElementById('bkVoiceText').textContent = '';
   document.getElementById('bkModalTitle').textContent = 'New Booking';
   document.getElementById('bkSubmitBtn').textContent  = '📅 Save Booking + Calendar Sync';
   document.getElementById('bkSport').value    = '';
@@ -838,6 +844,7 @@ function editBk(btn) {
   var b  = bookings.find(function(x){ return x.id===id; });
   if (!b) return;
   document.getElementById('bkEditId').value   = b.id;
+  document.getElementById('bkVoiceBox').style.display = 'none';
   document.getElementById('bkModalTitle').textContent = 'Edit Booking';
   document.getElementById('bkSubmitBtn').textContent  = '✅ Update Booking';
   document.getElementById('bkSport').value    = b.sport;
@@ -1648,6 +1655,90 @@ if (currentRole && currentPin) {
   document.getElementById('loginScreen').classList.remove('open');
   applyRole();
   if (API_URL) init(); else showSetup();
+}
+</script>
+<script>
+// ── VOICE BOOKING ────────────────────────────────────────────────
+function parseVoice(text, names, now) {
+  var t = ' ' + text.toLowerCase().replace(/(\d),(\d)/g,'$1$2').replace(/([ap])\.m\./g,'$1m').replace(/\s+/g,' ') + ' ';
+  var o = { sport:'', date:'', start:'', end:'', name:'', total:'', advance:'', mode:'' }, m;
+  function pad(n){ return (n<10?'0':'')+n; }
+  if (/cricket/.test(t)) o.sport = 'Cricket'; else if (/foot ?ball/.test(t)) o.sport = 'Football';
+
+  var d = new Date(now);
+  var months = ['jan','feb','mar','apr','may','jun','jul','aug','sep','oct','nov','dec'];
+  var found = true;
+  if ((m = t.match(/ (\d{1,2})(?:st|nd|rd|th)? (jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*/))) {
+    d = new Date(now.getFullYear(), months.indexOf(m[2]), +m[1]);
+    if (d < new Date(now.getFullYear(), now.getMonth(), now.getDate())) d.setFullYear(d.getFullYear()+1);
+    t = t.replace(m[0], ' ');
+  } else if (/ (parso|parson|day after tomorrow) /.test(t)) d.setDate(d.getDate()+2);
+  else if (/ (kal|tomorrow) /.test(t)) d.setDate(d.getDate()+1);
+  else if (!/ (aaj|today) /.test(t)) found = false;
+  if (found) o.date = d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate());
+
+  var one = '(saa?de |sade )?(\\d{1,2})(?:[:.](\\d{2}))?(?: ?baje)?(?: ?(am|pm))?';
+  m = t.match(new RegExp(one + ' (?:se|to|till|-) (?:(?:shaam|sham|raat|subah) )?' + one));
+  if (m) {
+    var am = / (subah|morning) /.test(t) || m[4]==='am' || m[8]==='am';
+    var pm = / (shaam|sham|evening|raat|night|dopahar|afternoon) /.test(t) || m[4]==='pm' || m[8]==='pm';
+    var s = +m[2], e = +m[6];
+    var sm = m[3] ? +m[3] : (m[1]?30:0), em = m[7] ? +m[7] : (m[5]?30:0);
+    // Only fill the time when morning or evening is clear
+    if (am || pm || s > 12) {
+      var to24 = function(h, ap){ if (h > 12) return h; if (ap==='am') return h%12; return h%12 + 12; };
+      var sa = m[4] || (am ? 'am' : 'pm'), ea = m[8] || sa;
+      var sh = to24(s, sa), eh = to24(e, ea);
+      if (/ raat /.test(t) && s === 12) sh = 0;
+      if (eh*60+em <= sh*60+sm) eh = (eh+12)%24;
+      o.start = pad(sh)+':'+pad(sm); o.end = pad(eh)+':'+pad(em);
+    }
+  }
+  if ((m = t.match(/total (?:amount )?(?:rs\.? ?|₹ ?)?(\d+)/))) o.total = +m[1];
+  if ((m = t.match(/advance (?:rs\.? ?|₹ ?)?(\d+)/) || t.match(/ (?:rs\.? ?|₹ ?)?(\d+) (?:rupees |rupaye )?advance/))) o.advance = +m[1];
+  if (/ (cash|nakad) /.test(t)) o.mode = 'Cash'; else if (/ (online|upi|gpay|phonepe|paytm) /.test(t)) o.mode = 'Online';
+
+  var plain = ' ' + t.replace(/[^a-z0-9\u0900-\u097f]+/g,' ') + ' ';
+  var hits = names.filter(function(n){ return n && plain.indexOf(' '+n.toLowerCase().trim()+' ') > -1; })
+                  .sort(function(a,b){ return b.length-a.length; });
+  o.name = hits[0] || '';
+  return o;
+}
+
+function startVoiceBooking() {
+  var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) { showToast('❌ Voice not supported here. Open the app in Chrome'); return; }
+  var btn = document.getElementById('bkVoiceBtn'), label = btn.textContent;
+  var rec = new SR();
+  rec.lang = 'en-IN';
+  rec.onresult = function(ev){ fillFromVoice(ev.results[0][0].transcript); };
+  rec.onerror = function(){ showToast('❌ Could not hear. Check mic permission and internet'); };
+  rec.onend = function(){ btn.textContent = label; btn.disabled = false; };
+  btn.textContent = '🎙️ Listening...'; btn.disabled = true;
+  rec.start();
+}
+
+function fillFromVoice(text) {
+  var sel = document.getElementById('bkCustomer');
+  var search = document.getElementById('bkPlayerSearch');
+  if (search) { search.value = ''; filterPlayers('bkCustomer', ''); }
+  var names = Array.prototype.map.call(sel.options, function(x){ return x.value; });
+  var o = parseVoice(text, names, new Date());
+  function set(id, v){ document.getElementById(id).value = v; }
+  set('bkSport', o.sport); set('bkDate', o.date); set('bkStart', o.start); set('bkEnd', o.end);
+  set('bkCustomer', o.name); set('bkPhone', ''); if (o.name) onCustomerChange();
+  set('bkTotal', o.total); set('bkAdvance', o.advance || 0); set('bkAdvanceMode', o.mode);
+  calcDue();
+  set('bkStatus', (o.total && o.advance === o.total) ? 'Paid' : 'Pending');
+  var missing = [];
+  if (!o.sport) missing.push('sport');
+  if (!o.date) missing.push('date');
+  if (!o.start) missing.push('time (say subah or shaam)');
+  if (!o.name) missing.push('player');
+  if (!o.total) missing.push('total');
+  if (o.advance && !o.mode) missing.push('cash or online');
+  document.getElementById('bkVoiceText').textContent = 'Heard: "' + text + '"'
+    + (missing.length ? ' | Fill: ' + missing.join(', ') : ' | Check and tap Save');
 }
 </script>
 </body>
